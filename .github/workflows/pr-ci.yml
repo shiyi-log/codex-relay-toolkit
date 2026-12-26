@@ -1,0 +1,62 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # 只编译源码与解析公开模板，不导入中转程序或读取真实运行配置。
+          python3 -I - <<'PY'
+          import json
+          import plistlib
+          from pathlib import Path
+
+          scripts = [*Path(".").glob("*.py"), *Path("tests").glob("*.py")]
+          if not any(p.name.startswith("test_") for p in scripts):
+              raise SystemExit("未找到回归测试")
+          for path in scripts:
+              compile(path.read_bytes(), str(path), "exec")
+          routes = json.loads(Path("routes.example.json").read_text())
+          if not routes["order"] or set(routes["order"]) - routes["routes"].keys():
+              raise SystemExit("示例顺序引用了未知的路由")
+          for filename, keys in (("bridge-prefs.example.json", ("prefer_images", "prefer_text")),
+                                 ("sidecars.example.json", ("relays",))):
+              config = json.loads(Path(filename).read_text())
+              if not all(isinstance(config[k], list) for k in keys):
+                  raise SystemExit(f"{filename} 的列表格式不正确")
+          entries = set()
+          for path in Path("launchd").glob("*.plist.example"):
+              meta = plistlib.loads(path.read_bytes())
+              if meta["Label"] != path.name.removesuffix(".plist.example"):
+                  raise SystemExit(f"{path.name} 的服务名和文件名不匹配")
+              targets = [Path(v).name for v in meta["ProgramArguments"] if v.endswith(".py")]
+              if len(targets) != 1 or not Path(targets[0]).is_file():
+                  raise SystemExit(f"{path.name} 未引用可用的脚本入口")
+              entries.update(targets)
+          if not {"bridge.py", "watchdog.py", "takeover.py", "relay_attrib.py"} <= entries:
+              raise SystemExit("服务模板缺少必要的脚本入口")
+          print(f"已解析 {len(scripts)} 个 Python 文件和 {len(entries)} 个服务模板")
+          PY
